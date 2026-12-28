@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pool aim helper</title>
+<style>
+  body { margin:0; padding:24px; background:#0f5c46; color:#fff; font:18px/1.5 system-ui, sans-serif; }
+  main { max-width:32rem; margin:auto; }
+  button { font:inherit; font-weight:700; padding:14px 28px; border:0; border-radius:8px; background:#f4c430; color:#10231c; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Pool aim helper</h1>
+  <p>Use your right controller. The white dot is the marking tip.</p>
+  <p>A marks a point. B clears the balls. Press the right thumbstick to start over.</p>
+  <button id="start">Start mixed reality</button>
+  <p id="msg"></p>
+</main>
+
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+const R = 0.028575;                 // ball radius (2.25 inch ball)
+const MAX_CUT = 75 * Math.PI / 180;
+
+const renderer = new THREE.WebGLRenderer({ antialias:true, alpha:true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.01, 30);
+
+let pockets = [], balls = [], height = 0, pad = null, was = [];
+const marks = new THREE.Group(), guides = new THREE.Group();
+scene.add(marks, guides);
+
+function dot(pos, color, size, parent) {
+  const m = new THREE.Mesh(new THREE.SphereGeometry(size), new THREE.MeshBasicMaterial({ color }));
+  m.position.copy(pos);
+  parent.add(m);
+  return m;
+}
+
+// Text panel that floats above the controller
+const canvas = document.createElement('canvas');
+canvas.width = 768; canvas.height = 96;
+const texture = new THREE.CanvasTexture(canvas);
+const label = new THREE.Sprite(new THREE.SpriteMaterial({ map:texture, depthTest:false }));
+label.scale.set(0.32, 0.04, 1);
+label.position.set(0, 0.09, -0.03);
+function say(text) {
+  const c = canvas.getContext('2d');
+  c.fillStyle = '#10231c'; c.fillRect(0, 0, 768, 96);
+  c.fillStyle = '#fff'; c.font = '38px sans-serif'; c.textAlign = 'center';
+  c.fillText(text, 384, 62);
+  texture.needsUpdate = true;
+}
+
+function prompt() {
+  if (pockets.length < 6) say(`Touch pocket ${pockets.length + 1} of 6, press A`);
+  else if (!balls.length) say('Touch the top of the CUE ball, press A');
+  else if (balls.length === 1) say('Touch the top of a target ball, press A');
+}
+
+let tip = null;
+for (let i = 0; i < 2; i++) {
+  const c = renderer.xr.getController(i);
+  c.addEventListener('connected', e => {
+    if (e.data.handedness !== 'right') return;
+    pad = e.data.gamepad;
+    tip = dot(new THREE.Vector3(0, 0, -0.04), 0xffffff, 0.005, c);
+    c.add(label);
+  });
+  scene.add(c);
+}
+
+function mark() {
+  const p = tip.getWorldPosition(new THREE.Vector3());
+  if (pockets.length < 6) {
+    pockets.push(p);
+    dot(p, 0x222222, 0.02, marks);
+    if (pockets.length === 6) height = pockets.reduce((s, q) => s + q.y, 0) / 6 + R;
+  } else {
+    p.y = height;
+    balls.push(p);
+    dot(p, balls.length === 1 ? 0xffffff : 0xff8800, 0.01, marks);
+    if (balls.length > 1) solve();
+  }
+  prompt();
+}
+
+function clearBalls() {
+  balls = [];
+  guides.clear();
+  marks.children.slice(pockets.length).forEach(m => marks.remove(m));
+  prompt();
+}
+
+function blocked(a, b, target) {
+  const line = new THREE.Line3(a, b), near = new THREE.Vector3();
+  return balls.some((ball, i) =>
+    i !== 0 && i !== target &&
+    line.closestPointToPoint(ball, true, near).distanceTo(ball) < 2 * R);
+}
+
+// Thick line drawn as a thin cylinder
+function bar(a, b, color) {
+  const d = b.clone().sub(a);
+  const m = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.003, 0.003, d.length()),
+    new THREE.MeshBasicMaterial({ color }));
+  m.position.copy(a).addScaledVector(d, 0.5);
+  m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.normalize());
+  guides.add(m);
+}
+
+function solve() {
+  const cue = balls[0];
+  const centre = pockets.reduce((s, q) => s.add(q), new THREE.Vector3()).divideScalar(6);
+  let best = null;
+  for (let i = 1; i < balls.length; i++) {
+    for (const raw of pockets) {
+      const pocket = raw.clone().add(centre.clone().sub(raw).setLength(R));
+      pocket.y = height;
+      const obj = balls[i];
+      const dir = pocket.clone().sub(obj).normalize();
+      const ghost = obj.clone().addScaledVector(dir, -2 * R);   // cue ball position at impact
+      const cut = ghost.clone().sub(cue).angleTo(dir);
+      if (cut > MAX_CUT || blocked(cue, ghost, i) || blocked(obj, pocket, i)) continue;
+      const score = (cue.distanceTo(ghost) + obj.distanceTo(pocket)) / Math.cos(cut) ** 2;
+      if (!best || score < best.score) best = { score, ghost, obj, pocket };
+    }
+  }
+  guides.clear();
+  if (!best) { say('No clear shot found. Press B to redo'); return; }
+  bar(cue, best.ghost, 0x00e5ff);
+  bar(best.obj, best.pocket, 0xffe000);
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(R, 0.002, 8, 40),
+    new THREE.MeshBasicMaterial({ color:0x00e5ff }));
+  ring.rotation.x = Math.PI / 2;
+  ring.position.copy(best.ghost);
+  guides.add(ring);
+  say('Send the cue ball to the blue ring');
+}
+
+renderer.setAnimationLoop(() => {
+  if (pad && tip) {
+    const now = pad.buttons.map(b => b.pressed);
+    const hit = i => now[i] && !was[i];
+    if (hit(4)) mark();                       // A
+    if (hit(5)) clearBalls();                 // B
+    if (hit(3)) { pockets = []; balls = []; marks.clear(); guides.clear(); prompt(); }
+    was = now;
+  }
+  renderer.render(scene, camera);
+});
+
+document.getElementById('start').onclick = async () => {
+  try {
+    const session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures:['local-floor'] });
+    await renderer.xr.setSession(session);
+    prompt();
+  } catch (e) {
+    document.getElementById('msg').textContent =
+      'Mixed reality could not start. Open this page in the Meta Quest Browser.';
+  }
+};
+</script>
+</body>
+</html>
