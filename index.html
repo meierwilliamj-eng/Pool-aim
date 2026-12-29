@@ -11,7 +11,7 @@
 </head>
 <body>
 <h1>Pool aim helper</h1>
-<p>A marks pockets with the white dot, then the bare cloth. Then cover each ball with the solid ball (X on the left controller changes its color): A for the cue ball and your balls, trigger for balls in the way. Hold grip for fine aim. Tilt the right stick to slide the last ball into place. B undoes. Click the stick to clear balls. Grip and click redoes the table. Flick the right stick sideways to pick a ball to move, then A drops it in the new spot. Click the left stick to turn the table pin off or on.</p>
+<p>A marks pockets with the white dot, then the bare cloth. Then cover each ball with the solid ball (X on the left controller changes its color): A for the cue ball and your balls, trigger for balls in the way. Hold grip for fine aim. Tilt the right stick to slide the last ball into place. B undoes. Click the stick to clear balls. Grip and click redoes the table. To check your aim, strap the left controller to your cue, press Y, then touch the dot to the cue tip and near your back hand, pressing A each time. Flick the right stick sideways to pick a ball to move, then A drops it in the new spot. Click the left stick to turn the table pin off or on.</p>
 <button id="start">Start mixed reality</button>
 <p id="msg"></p>
 <script type="module">
@@ -57,7 +57,7 @@ for (let i = 0; i < 2; i++) {
   const c = renderer.xr.getController(i);
   c.addEventListener('connected', e => {
     if (e.data.hand) return;              // ignore bare hands, so pinches do nothing
-    if (e.data.handedness === 'left') leftPad = e.data.gamepad;
+    if (e.data.handedness === 'left') { leftPad = e.data.gamepad; leftCtrl = c; }
     if (e.data.handedness !== 'right') return;
     pad = e.data.gamepad;
     tip = new THREE.Mesh(new THREE.SphereGeometry(0.003), new THREE.MeshBasicMaterial());
@@ -93,7 +93,7 @@ function bar(a, b, color) {
 }
 
 function draw() {
-  marks.clear(); guides.clear();
+  marks.clear(); guides.clear(); shot = null;
   for (const p of pockets) ring(p, 0x888888, marks);
   balls.forEach((b, i) => {
     const color = i === 0 ? 0xffffff : b.mine ? 0xff8800 : 0xff2222;
@@ -144,7 +144,7 @@ function aim(fine) {
   preview.visible = laser.visible = true;
 }
 
-let pinOn = true, sWas = false;
+let pinOn = false, sWas = false;
 let selected = -1, flickWas = 0;          // -1 means placing a new ball
 
 function ballName(i) {
@@ -159,7 +159,62 @@ function unpin() {
   anchor = null; pinning = false;
 }
 
+// Cue tracking: the left controller is strapped to the real stick
+let leftCtrl = null, cal = null, stick = null, shot = null, calWas = false;
+const stickMat = new THREE.MeshBasicMaterial({ color:0xaaaaaa, transparent:true, opacity:0.55 });
+
+// Check mark / X, kept small in the upper right of your view
+const icon = document.createElement('canvas');
+icon.width = icon.height = 128;
+const iconMap = new THREE.CanvasTexture(icon);
+const badge = new THREE.Sprite(new THREE.SpriteMaterial({ map:iconMap, depthTest:false }));
+badge.scale.set(0.045, 0.045, 1);
+badge.visible = false;
+scene.add(badge);
+let shown = null;
+function drawBadge(good) {
+  if (good === shown) return;
+  shown = good;
+  const g = icon.getContext('2d');
+  g.clearRect(0, 0, 128, 128);
+  g.strokeStyle = good ? '#00ff55' : '#ff2222';
+  g.lineWidth = 18; g.lineCap = 'round';
+  g.beginPath();
+  if (good) { g.moveTo(18, 68); g.lineTo(50, 100); g.lineTo(110, 28); }
+  else { g.moveTo(24, 24); g.lineTo(104, 104); g.moveTo(104, 24); g.lineTo(24, 104); }
+  g.stroke();
+  iconMap.needsUpdate = true;
+}
+
+function checkStick() {
+  badge.visible = false;
+  stickMat.color.set(0xaaaaaa);
+  if (!shot || !stick || !leftCtrl || !leftCtrl.visible) return;
+  const front = leftCtrl.localToWorld(stick[0].clone());
+  const back = leftCtrl.localToWorld(stick[1].clone());
+  const ball = shot.cue.clone().applyMatrix4(table.matrix);
+  const want = shot.dir.clone().transformDirection(table.matrix).setY(0).normalize();
+  const have = front.clone().sub(back).setY(0).normalize();
+  const rel = ball.sub(front).setY(0);
+  if (rel.length() > 0.6) return;                  // stick is not at the ball
+  const angle = THREE.MathUtils.radToDeg(have.angleTo(want));
+  const sideways = Math.abs(rel.x * have.z - rel.z * have.x);
+  const good = angle < 1 && sideways < 0.008;      // 1 degree and 8 mm
+  stickMat.color.set(good ? 0x00ff55 : 0xff2222);
+  drawBadge(good);
+  const head = renderer.xr.getCamera();
+  badge.position.set(0.17, 0.13, -0.7).applyMatrix4(head.matrixWorld);
+  badge.visible = true;
+}
+
 function mark(mine) {
+  if (cal) {
+    if (!mine || !leftCtrl) return;
+    cal.push(leftCtrl.worldToLocal(tip.getWorldPosition(new THREE.Vector3())));
+    if (cal.length === 2) { stick = cal; cal = null; draw(); }
+    else say('Now touch the stick near your back hand, press A');
+    return;
+  }
 
   if (height !== null && !preview.visible) return;
   const p = table.worldToLocal(height === null
@@ -207,7 +262,11 @@ function solve() {
   bar(cue, best.ghost, 0x00e5ff);
   // Stick line: runs back from the cue ball along the same direction
   const aimDir = best.ghost.clone().sub(cue).normalize();
-  bar(cue.clone().addScaledVector(aimDir, -1), cue, 0x00ff66);
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.0065, 0.014, 1, 16), stickMat);
+  pole.position.copy(cue).addScaledVector(aimDir, -(R + 0.52));
+  pole.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), aimDir);
+  guides.add(pole);
+  shot = { cue:cue.clone(), dir:aimDir.clone() };
   // Tip-sized dot (13 mm) on the back of the cue ball, dead centre
   const spot = new THREE.Mesh(new THREE.SphereGeometry(0.0065), paint(0xff00ff));
   spot.position.copy(cue).addScaledVector(aimDir, -R);
@@ -267,6 +326,10 @@ renderer.setAnimationLoop((time, frame) => {
     say(pinOn ? 'Table pin ON' : 'Table pin OFF');
   }
   sWas = st;
+  const yb = !!leftPad?.buttons[5]?.pressed;
+  if (yb && !calWas && height !== null) { cal = []; say('Touch the dot to the stick TIP, press A'); }
+  calWas = yb;
+  checkStick();
   if (pad && tip) {
     const now = pad.buttons.map(b => b.pressed);
     const hit = i => now[i] && !was[i];
@@ -279,6 +342,7 @@ renderer.setAnimationLoop((time, frame) => {
       draw();
     }
     flickWas = flick;
+    if (cal) preview.visible = laser.visible = false;
     if (hit(4)) mark(true);                          // A
     if (hit(0)) mark(false);                         // trigger
     if (hit(5)) { balls.pop(); selected = -1; draw(); }             // B
