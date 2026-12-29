@@ -3,69 +3,42 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pool aim AI</title>
+<title>Pool aim helper</title>
 <style>
   body { margin:0; padding:24px; background:#0f5c46; color:#fff; font:18px/1.5 system-ui, sans-serif; }
-  button, select { font:inherit; margin:4px 0; padding:10px 18px; max-width:100%; }
-  video { width:240px; display:block; }
+  button { font:inherit; padding:14px 28px; }
 </style>
 </head>
 <body>
-<h1>Pool aim AI</h1>
-<p><button id="cam">1. Start camera</button> <select id="list" aria-label="Camera"></select></p>
-<p><button id="start">2. Start mixed reality</button></p>
-<p id="msg">Loading the AI...</p>
-<video id="video" autoplay playsinline muted></video>
-
-<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<h1>Pool aim helper</h1>
+<p>A marks pockets, then the cue ball, then your balls. Trigger marks a ball in the way. Tilt the right stick to slide the last ball into place. B undoes. Click the stick to clear balls. Grip and click redoes the table.</p>
+<button id="start">Start mixed reality</button>
+<p id="msg"></p>
 <script type="module">
 import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
 
-const $ = id => document.getElementById(id);
 const R = 0.028575, MAX_CUT = 75 * Math.PI / 180;
-const COLORS = [0xff0000, 0x00ff00, 0x0066ff, 0xffff00];
-const NAMES = ['RED', 'GREEN', 'BLUE', 'YELLOW'];
-let model, stream, ctrl, pad, was = [];
-let corners = [], pockets = [], balls = [], clicks = [], panel = null, eye, busy = false;
-
-cocoSsd.load({ base:'mobilenet_v2' })
-  .then(m => { model = m; $('msg').textContent = 'AI ready.'; })
-  .catch(() => $('msg').textContent = 'The AI did not load. Reload the page.');
-
-async function startCamera(id) {
-  try {
-    if (stream) stream.getTracks().forEach(t => t.stop());
-    stream = await navigator.mediaDevices.getUserMedia({ video: {
-      width:{ ideal:1280 }, height:{ ideal:960 },
-      ...(id ? { deviceId:{ exact:id } } : { facingMode:'environment' }) } });
-    $('video').srcObject = stream;
-    const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
-    $('list').replaceChildren(...cams.map((d, i) => new Option(d.label || 'Camera ' + (i + 1), d.deviceId)));
-    $('list').value = stream.getVideoTracks()[0].getSettings().deviceId;
-  } catch (e) { $('msg').textContent = 'Camera did not start: ' + e.message; }
-}
-$('cam').onclick = () => startCamera();
-$('list').onchange = () => startCamera($('list').value);
-
 const renderer = new THREE.WebGLRenderer({ antialias:true, alpha:true });
 renderer.setSize(innerWidth, innerHeight);
 renderer.xr.enabled = true;
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.01, 30);
-const marks = new THREE.Group(), guides = new THREE.Group();
-const laser = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color:0xffffff }));
-const cursor = new THREE.Mesh(new THREE.SphereGeometry(0.008), new THREE.MeshBasicMaterial({ depthTest:false }));
-cursor.renderOrder = 2;
-laser.frustumCulled = false;
-scene.add(marks, guides, laser, cursor);
+
+// Everything on the table lives in "table", which is pinned to the real room
+const table = new THREE.Group(), marks = new THREE.Group(), guides = new THREE.Group();
+table.matrixAutoUpdate = false;
+table.add(marks, guides);
+scene.add(table);
+
+let pockets = [], balls = [], height = 0, pad, tip, was = [], last = 0;
+let anchor = null, anchorStart = null, pinning = false;
 
 const text = document.createElement('canvas');
 text.width = 900; text.height = 96;
 const texture = new THREE.CanvasTexture(text);
 const label = new THREE.Sprite(new THREE.SpriteMaterial({ map:texture, depthTest:false }));
-label.scale.set(0.45, 0.048, 1);
-label.position.set(0, 0.1, -0.03);
+label.scale.set(0.4, 0.043, 1);
+label.position.set(0, 0.09, -0.03);
 function say(t) {
   const c = text.getContext('2d');
   c.fillStyle = '#10231c'; c.fillRect(0, 0, 900, 96);
@@ -73,268 +46,156 @@ function say(t) {
   c.fillText(t, 450, 60);
   texture.needsUpdate = true;
 }
+function prompt() {
+  if (pockets.length < 6) say(`Pocket ${pockets.length + 1} of 6, press A`);
+  else if (!balls.length) say('Top of the CUE ball, press A');
+  else say('A: your ball.  Trigger: ball in the way');
+}
 
-let tip;
 for (let i = 0; i < 2; i++) {
   const c = renderer.xr.getController(i);
   c.addEventListener('connected', e => {
     if (e.data.handedness !== 'right') return;
-    ctrl = c; pad = e.data.gamepad;
-    tip = new THREE.Mesh(new THREE.SphereGeometry(0.005), new THREE.MeshBasicMaterial());
+    pad = e.data.gamepad;
+    tip = new THREE.Mesh(new THREE.SphereGeometry(0.003), new THREE.MeshBasicMaterial());
     tip.position.set(0, 0, -0.04);
     c.add(tip, label);
   });
   scene.add(c);
 }
 
+const paint = color => new THREE.MeshBasicMaterial({ color });
 function ring(pos, color, parent) {
-  const m = new THREE.Mesh(new THREE.TorusGeometry(R, 0.003, 8, 32), new THREE.MeshBasicMaterial({ color }));
+  const m = new THREE.Mesh(new THREE.TorusGeometry(R, 0.0012, 8, 48), paint(color));
   m.rotation.x = Math.PI / 2;
   m.position.copy(pos);
   parent.add(m);
 }
-
-const mid = (a, b) => a.clone().add(b).multiplyScalar(0.5);
-const clothY = () => corners.reduce((s, c) => s + c.y, 0) / 4;
-
-const step = () => corners.length < 4 ? `Corner pocket ${corners.length + 1} of 4 (go around), press A`
-  : pockets.length < 6 ? `Side pocket ${pockets.length - 3} of 2, press A`
-  : 'Look at the whole table, click the stick';
-
-// 4 corners first, then the 2 side pockets
-function markPocket() {
-  const p = tip.getWorldPosition(new THREE.Vector3());
-  if (corners.length < 4) {
-    corners.push(p);
-    if (corners.length === 4) pockets = [...corners];
-  } else {
-    pockets.push(p);
-  }
-  draw();
-  say(step());
-}
-
-function draw() {
-  marks.clear(); guides.clear();
-  corners.forEach((c, i) => ring(c, COLORS[i], marks));
-  pockets.slice(4).forEach(p => ring(p, 0x222222, marks));
-  for (const b of balls) {
-    const color = b.type === 'cue' ? 0xffffff : b.type === 'mine' ? 0xff8800 : 0xff00ff;
-    ring(b.pos, color, marks);
-  }
-  solve();
-}
-
-// Freeze a camera frame on a floating screen
-function snapshot() {
-  const v = $('video');
-  if (!v.videoWidth) { say('No camera. Exit and press Start camera'); return; }
-  if (!model) { say('AI still loading, try again'); return; }
-  const shot = document.createElement('canvas');
-  shot.width = v.videoWidth; shot.height = v.videoHeight;
-  shot.getContext('2d').drawImage(v, 0, 0);
-  const head = renderer.xr.getCamera();
-  eye = head.getWorldPosition(new THREE.Vector3());
-  const fwd = head.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
-  closePanel();
-  panel = new THREE.Mesh(
-    new THREE.PlaneGeometry(1.4, 1.4 * shot.height / shot.width),
-    new THREE.MeshBasicMaterial({ map:new THREE.CanvasTexture(shot), depthTest:false }));
-  panel.material.map.colorSpace = THREE.SRGBColorSpace;
-  panel.renderOrder = 1;
-  panel.position.copy(eye).addScaledVector(fwd, 1.1);
-  panel.lookAt(eye);
-  panel.userData.shot = shot;
-  scene.add(panel);
-  clicks = [];
-  say('In the photo, pull trigger on RED corner');
-}
-
-function closePanel() {
-  if (panel) scene.remove(panel);
-  panel = null;
-}
-
-// Maps photo pixels to table positions using the 4 clicked corners
-function homography(from, to) {
-  const m = [];
-  from.forEach(([x, y], i) => {
-    const [X, Z] = to[i];
-    m.push([x, y, 1, 0, 0, 0, -X * x, -X * y, X]);
-    m.push([0, 0, 0, x, y, 1, -Z * x, -Z * y, Z]);
-  });
-  for (let c = 0; c < 8; c++) {
-    let p = c;
-    for (let r = c + 1; r < 8; r++) if (Math.abs(m[r][c]) > Math.abs(m[p][c])) p = r;
-    [m[c], m[p]] = [m[p], m[c]];
-    for (let r = 0; r < 8; r++) {
-      if (r === c) continue;
-      const f = m[r][c] / m[c][c];
-      for (let k = c; k < 9; k++) m[r][k] -= f * m[c][k];
-    }
-  }
-  const h = m.map((row, i) => row[8] / row[i]);
-  return (x, y) => {
-    const w = h[6] * x + h[7] * y + 1;
-    return [(h[0] * x + h[1] * y + h[2]) / w, (h[3] * x + h[4] * y + h[5]) / w];
-  };
-}
-
-function onTable(p) {
-  const [a, b, , d] = corners;
-  const along = e => p.clone().sub(a).setY(0).dot(e.clone().sub(a).setY(0)) / e.clone().sub(a).setY(0).lengthSq();
-  return [along(b), along(d)].every(t => t > 0 && t < 1);
-}
-
-async function detect() {
-  busy = true;
-  say('AI is looking for balls, hold on...');
-  try {
-    const shot = panel.userData.shot, w = shot.width, h = shot.height;
-    const map = homography(clicks, corners.map(c => [c.x, c.z]));
-    const size = Math.ceil(Math.max(w, h) / 3), found = [];
-    const piece = document.createElement('canvas');
-    piece.width = piece.height = size;
-    for (let y = 0; y < h; y += size * 0.75)
-      for (let x = 0; x < w; x += size * 0.75) {
-        const g = piece.getContext('2d');
-        g.clearRect(0, 0, size, size);
-        g.drawImage(shot, x, y, size, size, 0, 0, size, size);
-        for (const r of await model.detect(piece, 20, 0.15)) {
-          const [bx, by, bw, bh] = r.bbox;
-          if (r.class === 'sports ball' && bw < size / 2)
-            found.push({ x:x + bx + bw / 2, y:y + by + bh / 2, score:r.score });
-        }
-      }
-    const y0 = clothY();
-    balls = [];
-    for (const f of found.sort((a, b) => b.score - a.score)) {
-      const [X, Z] = map(f.x, f.y);
-      const pos = new THREE.Vector3(X, y0, Z);
-      pos.lerp(eye, R / (eye.y - y0));   // allow for the height of the ball
-      if (onTable(pos) && !balls.some(b => b.pos.distanceTo(pos) < 1.6 * R))
-        balls.push({ pos, type:'other' });
-    }
-    closePanel();
-    draw();
-    say(`Found ${balls.length}. Trigger on the CUE ball`);
-  } catch (e) {
-    closePanel();
-    say('Scan failed. Click the stick to retry');
-  }
-  busy = false;
-}
-
-function aim() {
-  const from = ctrl.getWorldPosition(new THREE.Vector3());
-  const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(ctrl.getWorldQuaternion(new THREE.Quaternion()));
-  let hit = null, uv = null;
-  if (panel) {
-    const i = new THREE.Raycaster(from, dir).intersectObject(panel)[0];
-    if (i) { hit = i.point; uv = i.uv; }
-  } else if (pockets.length) {
-    const t = (clothY() + R - from.y) / dir.y;
-    if (t > 0 && t < 5) hit = from.clone().addScaledVector(dir, t);
-  }
-  laser.visible = cursor.visible = !!hit;
-  if (hit) {
-    cursor.position.copy(hit);
-    laser.geometry.setFromPoints([from, hit]);
-  }
-  return { hit, uv };
-}
-
-const nearest = p => balls.find(b => b.pos.distanceTo(p) < 2 * R);
-
-function trigger({ hit, uv }) {
-  if (!hit) return;
-  if (panel) {
-    const s = panel.userData.shot;
-    clicks.push([uv.x * s.width, (1 - uv.y) * s.height]);
-    if (clicks.length < 4) say(`Now the ${NAMES[clicks.length]} corner`);
-    else detect();
-    return;
-  }
-  const ball = nearest(hit);
-  if (!ball) return;
-  if (!balls.some(b => b.type === 'cue')) ball.type = 'cue';
-  else if (ball.type !== 'cue') ball.type = ball.type === 'mine' ? 'other' : 'mine';
-  draw();
-}
-
-function solve() {
-  const cue = balls.find(b => b.type === 'cue');
-  if (!cue) return;
-  const y = clothY() + R;
-  const centre = corners.reduce((s, c) => s.add(c), new THREE.Vector3()).divideScalar(4);
-  let best = null;
-  for (const t of balls.filter(b => b.type === 'mine'))
-    for (const raw of pockets) {
-      const pocket = raw.clone().add(centre.clone().sub(raw).setLength(R)).setY(y);
-      const dir = pocket.clone().sub(t.pos).normalize();
-      const ghost = t.pos.clone().addScaledVector(dir, -2 * R);
-      const cut = ghost.clone().sub(cue.pos).angleTo(dir);
-      const blocked = (a, b) => {
-        const line = new THREE.Line3(a, b), near = new THREE.Vector3();
-        return balls.some(o => o !== cue && o !== t &&
-          line.closestPointToPoint(o.pos, true, near).distanceTo(o.pos) < 2 * R);
-      };
-      if (cut > MAX_CUT || blocked(cue.pos, ghost) || blocked(t.pos, pocket)) continue;
-      const score = (cue.pos.distanceTo(ghost) + t.pos.distanceTo(pocket)) / Math.cos(cut) ** 2;
-      if (!best || score < best.score) best = { score, ghost, obj:t.pos, pocket };
-    }
-  if (!best) {
-    say(balls.some(b => b.type === 'mine') ? 'No clear shot' : 'Now trigger on YOUR balls');
-    return;
-  }
-  bar(cue.pos, best.ghost, 0x00e5ff);
-  bar(best.obj, best.pocket, 0xffe000);
-  ring(best.ghost, 0x00e5ff, guides);
-  say('Send the cue ball to the blue ring');
-}
-
 function bar(a, b, color) {
   const d = b.clone().sub(a);
-  const m = new THREE.Mesh(new THREE.CylinderGeometry(0.003, 0.003, d.length()),
-    new THREE.MeshBasicMaterial({ color }));
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(0.002, 0.002, d.length()), paint(color));
   m.position.copy(a).addScaledVector(d, 0.5);
   m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.normalize());
   guides.add(m);
 }
 
-renderer.setAnimationLoop(() => {
-  if (pad && ctrl) {
+function draw() {
+  marks.clear(); guides.clear();
+  for (const p of pockets) ring(p, 0x888888, marks);
+  balls.forEach((b, i) => {
+    const color = i === 0 ? 0xffffff : b.mine ? 0xff8800 : 0xff2222;
+    ring(b.pos, color, marks);                       // hugs the middle of the ball
+    const top = new THREE.Mesh(new THREE.SphereGeometry(0.003), paint(color));
+    top.position.copy(b.pos).y += R;                 // should sit on top of the ball
+    marks.add(top);
+  });
+  prompt();
+  solve();
+}
+
+function mark(mine) {
+  const p = table.worldToLocal(tip.getWorldPosition(new THREE.Vector3()));
+  if (pockets.length < 6) {
+    if (!mine) return;
+    pockets.push(p);
+    if (pockets.length === 6) height = pockets.reduce((s, q) => s + q.y, 0) / 6 + R;
+  } else {
+    if (!mine && !balls.length) return;
+    balls.push({ pos:p.setY(height), mine });
+  }
+  draw();
+}
+
+function solve() {
+  if (balls.length < 2) return;
+  const cue = balls[0].pos;
+  const centre = pockets.reduce((s, q) => s.add(q), new THREE.Vector3()).divideScalar(6);
+  let best = null;
+  for (const t of balls.slice(1).filter(b => b.mine))
+    for (const raw of pockets) {
+      const pocket = raw.clone().add(centre.clone().sub(raw).setLength(R)).setY(height);
+      const dir = pocket.clone().sub(t.pos).normalize();
+      const ghost = t.pos.clone().addScaledVector(dir, -2 * R);
+      const cut = ghost.clone().sub(cue).angleTo(dir);
+      const blocked = (a, b) => {
+        const line = new THREE.Line3(a, b), near = new THREE.Vector3();
+        return balls.slice(1).some(o => o !== t &&
+          line.closestPointToPoint(o.pos, true, near).distanceTo(o.pos) < 2 * R);
+      };
+      if (cut > MAX_CUT || blocked(cue, ghost) || blocked(t.pos, pocket)) continue;
+      const score = (cue.distanceTo(ghost) + t.pos.distanceTo(pocket)) / Math.cos(cut) ** 2;
+      if (!best || score < best.score) best = { score, ghost, obj:t.pos, pocket };
+    }
+  if (!best) { if (balls.some((b, i) => i && b.mine)) say('No clear shot'); return; }
+  bar(cue, best.ghost, 0x00e5ff);
+  bar(best.obj, best.pocket, 0xffe000);
+  ring(best.ghost, 0x00e5ff, guides);
+}
+
+// Pin the table to the room so marks stay put
+function pin(frame) {
+  const space = renderer.xr.getReferenceSpace();
+  if (!anchor && !pinning && pockets.length === 6 && frame.createAnchor) {
+    pinning = true;
+    const p = pockets[0].clone().applyMatrix4(table.matrix);
+    frame.createAnchor(new XRRigidTransform({ x:p.x, y:p.y, z:p.z }), space)
+      .then(a => { anchor = a; anchorStart = null; })
+      .catch(() => say('Could not pin table, marks may drift'));
+  }
+  if (!anchor) return;
+  const pose = frame.getPose(anchor.anchorSpace, space);
+  if (!pose) return;
+  const now = new THREE.Matrix4().fromArray(pose.transform.matrix);
+  if (!anchorStart) anchorStart = now.clone().invert().multiply(table.matrix);
+  table.matrix.copy(now).multiply(anchorStart);
+  table.matrixWorldNeedsUpdate = true;
+}
+
+function nudge(dt) {
+  const x = pad.axes[2] || 0, y = pad.axes[3] || 0;
+  if (!balls.length || Math.hypot(x, y) < 0.3) return;
+  const head = renderer.xr.getCamera();
+  const f = head.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
+  const move = new THREE.Vector3(-f.z, 0, f.x).multiplyScalar(x).addScaledVector(f, -y);
+  move.applyQuaternion(new THREE.Quaternion().setFromRotationMatrix(table.matrix).invert()).setY(0);
+  balls.at(-1).pos.addScaledVector(move, 0.03 * dt);   // up to 3 cm per second
+  draw();
+}
+
+renderer.setAnimationLoop((time, frame) => {
+  const dt = Math.min((time - last) / 1000, 0.05);
+  last = time;
+  if (frame) pin(frame);
+  if (pad && tip) {
     const now = pad.buttons.map(b => b.pressed);
     const hit = i => now[i] && !was[i];
-    const a = aim();
-    if (!busy) {
-      if (hit(0)) trigger(a);
-      if (hit(4)) {                                   // A
-        if (pockets.length < 6) markPocket();
-        else if (!panel && a.hit) { balls.push({ pos:a.hit.clone(), type:'other' }); draw(); }
+    if (hit(4)) mark(true);                          // A
+    if (hit(0)) mark(false);                         // trigger
+    if (hit(5)) { balls.pop(); draw(); }             // B
+    if (hit(3)) {                                    // stick click
+      balls = [];
+      if (now[1]) {                                  // with grip: redo table
+        pockets = [];
+        if (anchor) anchor.delete();
+        anchor = null; pinning = false;
+        table.matrix.identity(); table.matrixWorldNeedsUpdate = true;
       }
-      if (hit(5) && !panel && a.hit) {                // B
-        balls = balls.filter(b => b !== nearest(a.hit)); draw();
-      }
-      if (hit(3)) {                                   // thumbstick
-        if (now[1]) {                                 // with grip: redo table
-          corners = []; pockets = []; balls = []; closePanel(); draw();
-          say(step());
-        } else if (pockets.length === 6) snapshot();
-      }
-    }
+      draw();
+    } else if (!now[3]) nudge(dt);
     was = now;
   }
   renderer.render(scene, camera);
 });
 
-$('start').onclick = async () => {
+document.getElementById('start').onclick = async () => {
   try {
-    const session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures:['local-floor'] });
+    const session = await navigator.xr.requestSession('immersive-ar',
+      { requiredFeatures:['local-floor'], optionalFeatures:['anchors'] });
+    anchor = null; pinning = false;
     await renderer.xr.setSession(session);
-    say(step());
+    prompt();
   } catch (e) {
-    $('msg').textContent = 'Mixed reality did not start. Use the Quest Browser.';
+    document.getElementById('msg').textContent = 'Could not start. Use the Meta Quest Browser.';
   }
 };
 </script>
