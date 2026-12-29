@@ -128,6 +128,13 @@ function solve() {
     }
   if (!best) { if (balls.some((b, i) => i && b.mine)) say('No clear shot'); return; }
   bar(cue, best.ghost, 0x00e5ff);
+  // Stick line: runs back from the cue ball along the same direction
+  const aimDir = best.ghost.clone().sub(cue).normalize();
+  bar(cue.clone().addScaledVector(aimDir, -1), cue, 0x00ff66);
+  // Tip-sized dot (13 mm) on the back of the cue ball, dead centre
+  const spot = new THREE.Mesh(new THREE.SphereGeometry(0.0065), paint(0xff00ff));
+  spot.position.copy(cue).addScaledVector(aimDir, -R);
+  guides.add(spot);
   bar(best.obj, best.pocket, 0xffe000);
   ring(best.ghost, 0x00e5ff, guides);
 }
