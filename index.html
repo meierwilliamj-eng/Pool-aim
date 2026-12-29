@@ -11,7 +11,7 @@
 </head>
 <body>
 <h1>Pool aim helper</h1>
-<p>A marks pockets, then the cue ball, then your balls. Trigger marks a ball in the way. Tilt the right stick to slide the last ball into place. B undoes. Click the stick to clear balls. Grip and click redoes the table.</p>
+<p>A marks pockets with the white dot. Then cover each ball with the solid ball (X on the left controller changes its color): A for the cue ball and your balls, trigger for balls in the way. Hold grip for fine aim. Tilt the right stick to slide the last ball into place. B undoes. Click the stick to clear balls. Grip and click redoes the table.</p>
 <button id="start">Start mixed reality</button>
 <p id="msg"></p>
 <script type="module">
@@ -48,13 +48,14 @@ function say(t) {
 }
 function prompt() {
   if (pockets.length < 6) say(`Pocket ${pockets.length + 1} of 6, press A`);
-  else if (!balls.length) say('Top of the CUE ball, press A');
+  else if (!balls.length) say('Cover the CUE ball, press A');
   else say('A: your ball.  Trigger: ball in the way');
 }
 
 for (let i = 0; i < 2; i++) {
   const c = renderer.xr.getController(i);
   c.addEventListener('connected', e => {
+    if (e.data.handedness === 'left') leftPad = e.data.gamepad;
     if (e.data.handedness !== 'right') return;
     pad = e.data.gamepad;
     tip = new THREE.Mesh(new THREE.SphereGeometry(0.003), new THREE.MeshBasicMaterial());
@@ -93,8 +94,41 @@ function draw() {
   solve();
 }
 
+// Bold outline that follows a laser, for placing balls without touching them
+// Solid ball; X on the left controller changes its color
+const COLORS = [0x000000, 0xff00cc, 0x00ff00, 0xffff00, 0xffffff];
+let colorIndex = 0, leftPad, leftWas = false;
+const skin = paint(COLORS[0]);
+const preview = new THREE.Mesh(new THREE.SphereGeometry(R, 32, 20), skin);
+const laser = new THREE.Line(new THREE.BufferGeometry(),
+  new THREE.LineBasicMaterial({ color:0xffffff }));
+laser.frustumCulled = false;
+preview.visible = laser.visible = false;
+scene.add(preview, laser);
+const offset = new THREE.Vector3(), lastRaw = new THREE.Vector3();
+
+function aim(fine) {
+  preview.visible = laser.visible = false;
+  if (pockets.length < 6) return;
+  const c = tip.parent;
+  const from = c.getWorldPosition(new THREE.Vector3());
+  const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(c.getWorldQuaternion(new THREE.Quaternion()));
+  const a = table.worldToLocal(from.clone());
+  const d = table.worldToLocal(from.clone().add(dir)).sub(a);
+  const t = (height - a.y) / d.y;
+  if (!(t > 0 && t < 5)) return;
+  const raw = from.clone().addScaledVector(dir, t);
+  if (fine) offset.addScaledVector(raw.clone().sub(lastRaw), -0.85);   // grip = fine aim
+  lastRaw.copy(raw);
+  preview.position.copy(raw).add(offset);
+  laser.geometry.setFromPoints([from, preview.position]);
+  preview.visible = laser.visible = true;
+}
+
 function mark(mine) {
-  const p = table.worldToLocal(tip.getWorldPosition(new THREE.Vector3()));
+  if (pockets.length === 6 && !preview.visible) return;
+  const p = table.worldToLocal(pockets.length < 6
+    ? tip.getWorldPosition(new THREE.Vector3()) : preview.position.clone());
   if (pockets.length < 6) {
     if (!mine) return;
     pockets.push(p);
@@ -102,6 +136,7 @@ function mark(mine) {
   } else {
     if (!mine && !balls.length) return;
     balls.push({ pos:p.setY(height), mine });
+    offset.set(0, 0, 0);
   }
   draw();
 }
@@ -173,9 +208,13 @@ renderer.setAnimationLoop((time, frame) => {
   const dt = Math.min((time - last) / 1000, 0.05);
   last = time;
   if (frame) pin(frame);
+  const x = !!leftPad?.buttons[4]?.pressed;
+  if (x && !leftWas) skin.color.set(COLORS[colorIndex = (colorIndex + 1) % COLORS.length]);
+  leftWas = x;
   if (pad && tip) {
     const now = pad.buttons.map(b => b.pressed);
     const hit = i => now[i] && !was[i];
+    aim(now[1]);
     if (hit(4)) mark(true);                          // A
     if (hit(0)) mark(false);                         // trigger
     if (hit(5)) { balls.pop(); draw(); }             // B
