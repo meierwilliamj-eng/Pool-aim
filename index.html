@@ -56,12 +56,23 @@ function prompt() {
 for (let i = 0; i < 2; i++) {
   const c = renderer.xr.getController(i);
   c.addEventListener('connected', e => {
+    if (e.data.hand) return;              // ignore bare hands, so pinches do nothing
     if (e.data.handedness === 'left') leftPad = e.data.gamepad;
     if (e.data.handedness !== 'right') return;
     pad = e.data.gamepad;
     tip = new THREE.Mesh(new THREE.SphereGeometry(0.003), new THREE.MeshBasicMaterial());
     tip.position.set(0, 0, -0.04);
     c.add(tip, label);
+  });
+  c.addEventListener('disconnected', e => {
+    const src = e.data;
+    if (!src || src.hand) return;
+    if (src.gamepad === leftPad) leftPad = null;
+    if (src.gamepad === pad) {
+      c.remove(tip, label);
+      pad = tip = null; was = [];
+      preview.visible = laser.visible = false;
+    }
   });
   scene.add(c);
 }
