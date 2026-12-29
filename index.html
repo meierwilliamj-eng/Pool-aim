@@ -11,7 +11,7 @@
 </head>
 <body>
 <h1>Pool aim helper</h1>
-<p>A marks pockets with the white dot, then the bare cloth. Then cover each ball with the solid ball (X on the left controller changes its color): A for the cue ball and your balls, trigger for balls in the way. Hold grip for fine aim. Tilt the right stick to slide the last ball into place. B undoes. Click the stick to clear balls. Grip and click redoes the table.</p>
+<p>A marks pockets with the white dot, then the bare cloth. Then cover each ball with the solid ball (X on the left controller changes its color): A for the cue ball and your balls, trigger for balls in the way. Hold grip for fine aim. Tilt the right stick to slide the last ball into place. B undoes. Click the stick to clear balls. Grip and click redoes the table. If things shift, press Y on the left controller and touch the red, then green pocket. Click the left stick to turn the table pin off or on.</p>
 <button id="start">Start mixed reality</button>
 <p id="msg"></p>
 <script type="module">
@@ -83,7 +83,8 @@ function bar(a, b, color) {
 
 function draw() {
   marks.clear(); guides.clear();
-  for (const p of pockets) ring(p, 0x888888, marks);
+  pockets.forEach((p, i) =>
+    ring(p, i === 0 ? 0xff0000 : i === 1 ? 0x00ff00 : 0x888888, marks));
   balls.forEach((b, i) => {
     const color = i === 0 ? 0xffffff : b.mine ? 0xff8800 : 0xff2222;
     ring(b.pos, color, marks);                       // hugs the middle of the ball
@@ -126,7 +127,38 @@ function aim(fine) {
   preview.visible = laser.visible = true;
 }
 
+// Realign: touch the first two pockets again to snap everything back
+let touches = null, pinOn = true, yWas = false, sWas = false;
+
+function unpin() {
+  if (anchor) anchor.delete();
+  anchor = null; pinning = false;
+}
+
+function realign(point) {
+  touches.push(point);
+  if (touches.length < 2) { say('Now touch the GREEN pocket, press A'); return; }
+  const [p0, p1] = pockets.slice(0, 2).map(q => q.clone().applyMatrix4(table.matrix));
+  const [q0, q1] = touches;
+  const heading = (a, b) => Math.atan2(b.x - a.x, b.z - a.z);
+  const from = p0.add(p1).multiplyScalar(0.5);
+  const turn = heading(...pockets.slice(0, 2).map(q => q.clone().applyMatrix4(table.matrix))) ;
+  const to = q0.clone().add(q1).multiplyScalar(0.5);
+  const move = new THREE.Matrix4().makeTranslation(to.x, to.y, to.z)
+    .multiply(new THREE.Matrix4().makeRotationY(heading(q0, q1) - turn))
+    .multiply(new THREE.Matrix4().makeTranslation(-from.x, -from.y, -from.z));
+  table.matrix.premultiply(move);
+  table.matrixWorldNeedsUpdate = true;
+  unpin();
+  touches = null;
+  draw();
+}
+
 function mark(mine) {
+  if (touches) {
+    if (mine) realign(tip.getWorldPosition(new THREE.Vector3()));
+    return;
+  }
   if (height !== null && !preview.visible) return;
   const p = table.worldToLocal(height === null
     ? tip.getWorldPosition(new THREE.Vector3()) : preview.position.clone());
@@ -181,6 +213,7 @@ function solve() {
 // Pin the table to the room so marks stay put
 function pin(frame) {
   const space = renderer.xr.getReferenceSpace();
+  if (!pinOn) return;
   if (!anchor && !pinning && pockets.length === 6 && frame.createAnchor) {
     pinning = true;
     const p = pockets.reduce((s, q) => s.add(q), new THREE.Vector3())
@@ -221,10 +254,19 @@ renderer.setAnimationLoop((time, frame) => {
   const x = !!leftPad?.buttons[4]?.pressed;
   if (x && !leftWas) skin.color.set(COLORS[colorIndex = (colorIndex + 1) % COLORS.length]);
   leftWas = x;
+  const y = !!leftPad?.buttons[5]?.pressed, st = !!leftPad?.buttons[3]?.pressed;
+  if (y && !yWas && height !== null) { touches = []; say('Touch the RED pocket, press A'); }
+  if (st && !sWas) {
+    pinOn = !pinOn;
+    unpin();
+    say(pinOn ? 'Table pin ON' : 'Table pin OFF');
+  }
+  yWas = y; sWas = st;
   if (pad && tip) {
     const now = pad.buttons.map(b => b.pressed);
     const hit = i => now[i] && !was[i];
     aim(now[1]);
+    if (touches) preview.visible = laser.visible = false;
     if (hit(4)) mark(true);                          // A
     if (hit(0)) mark(false);                         // trigger
     if (hit(5)) { balls.pop(); draw(); }             // B
@@ -237,7 +279,7 @@ renderer.setAnimationLoop((time, frame) => {
         table.matrix.identity(); table.matrixWorldNeedsUpdate = true;
       }
       draw();
-    } else if (!now[3]) nudge(dt);
+    } else if (!now[3] && now[1]) nudge(dt);       // only while holding grip
     was = now;
   }
   renderer.render(scene, camera);
