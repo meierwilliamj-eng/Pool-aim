@@ -11,7 +11,7 @@
 </head>
 <body>
 <h1>Pool aim helper</h1>
-<p>A marks pockets with the white dot, then the bare cloth. Then cover each ball with the solid ball (X on the left controller changes its color): A for the cue ball and your balls, trigger for balls in the way. Hold grip for fine aim. Tilt the right stick to slide the last ball into place. B undoes. Click the stick to clear balls. Grip and click redoes the table. If things shift, press Y on the left controller and touch the red, then green pocket. Click the left stick to turn the table pin off or on.</p>
+<p>A marks pockets with the white dot, then the bare cloth. Then cover each ball with the solid ball (X on the left controller changes its color): A for the cue ball and your balls, trigger for balls in the way. Hold grip for fine aim. Tilt the right stick to slide the last ball into place. B undoes. Click the stick to clear balls. Grip and click redoes the table. Flick the right stick sideways to pick a ball to move, then A drops it in the new spot. Click the left stick to turn the table pin off or on.</p>
 <button id="start">Start mixed reality</button>
 <p id="msg"></p>
 <script type="module">
@@ -37,8 +37,8 @@ const text = document.createElement('canvas');
 text.width = 900; text.height = 96;
 const texture = new THREE.CanvasTexture(text);
 const label = new THREE.Sprite(new THREE.SpriteMaterial({ map:texture, depthTest:false }));
-label.scale.set(0.4, 0.043, 1);
-label.position.set(0, 0.09, -0.03);
+label.scale.set(0.22, 0.0235, 1);
+label.position.set(0, -0.07, 0.04);
 function say(t) {
   const c = text.getContext('2d');
   c.fillStyle = '#10231c'; c.fillRect(0, 0, 900, 96);
@@ -83,8 +83,7 @@ function bar(a, b, color) {
 
 function draw() {
   marks.clear(); guides.clear();
-  pockets.forEach((p, i) =>
-    ring(p, i === 0 ? 0xff0000 : i === 1 ? 0x00ff00 : 0x888888, marks));
+  for (const p of pockets) ring(p, 0x888888, marks);
   balls.forEach((b, i) => {
     const color = i === 0 ? 0xffffff : b.mine ? 0xff8800 : 0xff2222;
     ring(b.pos, color, marks);                       // hugs the middle of the ball
@@ -94,6 +93,13 @@ function draw() {
   });
   prompt();
   solve();
+  if (selected >= 0) {
+    const arrow = new THREE.Mesh(new THREE.ConeGeometry(0.012, 0.03, 12), paint(0xffffff));
+    arrow.position.copy(balls[selected].pos).y += 0.09;
+    arrow.rotation.x = Math.PI;                      // points down at the ball
+    marks.add(arrow);
+    say(`Moving: ${ballName(selected)}. A drops it`);
+  }
 }
 
 // Bold outline that follows a laser, for placing balls without touching them
@@ -127,38 +133,23 @@ function aim(fine) {
   preview.visible = laser.visible = true;
 }
 
-// Realign: touch the first two pockets again to snap everything back
-let touches = null, pinOn = true, yWas = false, sWas = false;
+let pinOn = true, sWas = false;
+let selected = -1, flickWas = 0;          // -1 means placing a new ball
+
+function ballName(i) {
+  if (i === 0) return 'CUE ball';
+  const mine = balls[i].mine;
+  const n = balls.slice(1, i + 1).filter(b => b.mine === mine).length;
+  return (mine ? 'your ball ' : 'blocker ') + n;
+}
 
 function unpin() {
   if (anchor) anchor.delete();
   anchor = null; pinning = false;
 }
 
-function realign(point) {
-  touches.push(point);
-  if (touches.length < 2) { say('Now touch the GREEN pocket, press A'); return; }
-  const [p0, p1] = pockets.slice(0, 2).map(q => q.clone().applyMatrix4(table.matrix));
-  const [q0, q1] = touches;
-  const heading = (a, b) => Math.atan2(b.x - a.x, b.z - a.z);
-  const from = p0.add(p1).multiplyScalar(0.5);
-  const turn = heading(...pockets.slice(0, 2).map(q => q.clone().applyMatrix4(table.matrix))) ;
-  const to = q0.clone().add(q1).multiplyScalar(0.5);
-  const move = new THREE.Matrix4().makeTranslation(to.x, to.y, to.z)
-    .multiply(new THREE.Matrix4().makeRotationY(heading(q0, q1) - turn))
-    .multiply(new THREE.Matrix4().makeTranslation(-from.x, -from.y, -from.z));
-  table.matrix.premultiply(move);
-  table.matrixWorldNeedsUpdate = true;
-  unpin();
-  touches = null;
-  draw();
-}
-
 function mark(mine) {
-  if (touches) {
-    if (mine) realign(tip.getWorldPosition(new THREE.Vector3()));
-    return;
-  }
+
   if (height !== null && !preview.visible) return;
   const p = table.worldToLocal(height === null
     ? tip.getWorldPosition(new THREE.Vector3()) : preview.position.clone());
@@ -169,6 +160,10 @@ function mark(mine) {
     if (!mine) return;
     height = p.y + R;                      // ball centres sit one radius above the cloth
     pockets.forEach(q => q.y = p.y);
+  } else if (selected >= 0) {
+    balls[selected].pos.copy(p.setY(height));
+    selected = -1;
+    offset.set(0, 0, 0);
   } else {
     if (!mine && !balls.length) return;
     balls.push({ pos:p.setY(height), mine });
@@ -243,7 +238,7 @@ function nudge(dt) {
   const f = head.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
   const move = new THREE.Vector3(-f.z, 0, f.x).multiplyScalar(x).addScaledVector(f, -y);
   move.applyQuaternion(new THREE.Quaternion().setFromRotationMatrix(table.matrix).invert()).setY(0);
-  balls.at(-1).pos.addScaledVector(move, 0.03 * dt);   // up to 3 cm per second
+  balls[selected >= 0 ? selected : balls.length - 1].pos.addScaledVector(move, 0.03 * dt);   // up to 3 cm per second
   draw();
 }
 
@@ -254,24 +249,30 @@ renderer.setAnimationLoop((time, frame) => {
   const x = !!leftPad?.buttons[4]?.pressed;
   if (x && !leftWas) skin.color.set(COLORS[colorIndex = (colorIndex + 1) % COLORS.length]);
   leftWas = x;
-  const y = !!leftPad?.buttons[5]?.pressed, st = !!leftPad?.buttons[3]?.pressed;
-  if (y && !yWas && height !== null) { touches = []; say('Touch the RED pocket, press A'); }
+  const st = !!leftPad?.buttons[3]?.pressed;
   if (st && !sWas) {
     pinOn = !pinOn;
     unpin();
     say(pinOn ? 'Table pin ON' : 'Table pin OFF');
   }
-  yWas = y; sWas = st;
+  sWas = st;
   if (pad && tip) {
     const now = pad.buttons.map(b => b.pressed);
     const hit = i => now[i] && !was[i];
     aim(now[1]);
-    if (touches) preview.visible = laser.visible = false;
+    const sx = pad.axes[2] || 0;                     // flick stick = pick a ball
+    const flick = Math.abs(sx) > 0.7 ? Math.sign(sx) : 0;
+    if (flick && !flickWas && !now[1] && balls.length) {
+      const n = balls.length + 1;
+      selected = (selected + 1 + flick + n) % n - 1;
+      draw();
+    }
+    flickWas = flick;
     if (hit(4)) mark(true);                          // A
     if (hit(0)) mark(false);                         // trigger
-    if (hit(5)) { balls.pop(); draw(); }             // B
+    if (hit(5)) { balls.pop(); selected = -1; draw(); }             // B
     if (hit(3)) {                                    // stick click
-      balls = [];
+      balls = []; selected = -1;
       if (now[1]) {                                  // with grip: redo table
         pockets = []; height = null;
         if (anchor) anchor.delete();
