@@ -11,7 +11,7 @@
 </head>
 <body>
 <h1>Pool aim helper</h1>
-<p>A marks pockets with the white dot. Then cover each ball with the solid ball (X on the left controller changes its color): A for the cue ball and your balls, trigger for balls in the way. Hold grip for fine aim. Tilt the right stick to slide the last ball into place. B undoes. Click the stick to clear balls. Grip and click redoes the table.</p>
+<p>A marks pockets with the white dot, then the bare cloth. Then cover each ball with the solid ball (X on the left controller changes its color): A for the cue ball and your balls, trigger for balls in the way. Hold grip for fine aim. Tilt the right stick to slide the last ball into place. B undoes. Click the stick to clear balls. Grip and click redoes the table.</p>
 <button id="start">Start mixed reality</button>
 <p id="msg"></p>
 <script type="module">
@@ -30,7 +30,7 @@ table.matrixAutoUpdate = false;
 table.add(marks, guides);
 scene.add(table);
 
-let pockets = [], balls = [], height = 0, pad, tip, was = [], last = 0;
+let pockets = [], balls = [], height = null, pad, tip, was = [], last = 0;
 let anchor = null, anchorStart = null, pinning = false;
 
 const text = document.createElement('canvas');
@@ -48,6 +48,7 @@ function say(t) {
 }
 function prompt() {
   if (pockets.length < 6) say(`Pocket ${pockets.length + 1} of 6, press A`);
+  else if (height === null) say('Touch the dot to bare cloth, press A');
   else if (!balls.length) say('Cover the CUE ball, press A');
   else say('A: your ball.  Trigger: ball in the way');
 }
@@ -109,7 +110,7 @@ const offset = new THREE.Vector3(), lastRaw = new THREE.Vector3();
 
 function aim(fine) {
   preview.visible = laser.visible = false;
-  if (pockets.length < 6) return;
+  if (height === null) return;
   const c = tip.parent;
   const from = c.getWorldPosition(new THREE.Vector3());
   const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(c.getWorldQuaternion(new THREE.Quaternion()));
@@ -126,13 +127,16 @@ function aim(fine) {
 }
 
 function mark(mine) {
-  if (pockets.length === 6 && !preview.visible) return;
-  const p = table.worldToLocal(pockets.length < 6
+  if (height !== null && !preview.visible) return;
+  const p = table.worldToLocal(height === null
     ? tip.getWorldPosition(new THREE.Vector3()) : preview.position.clone());
   if (pockets.length < 6) {
     if (!mine) return;
     pockets.push(p);
-    if (pockets.length === 6) height = pockets.reduce((s, q) => s + q.y, 0) / 6 + R;
+  } else if (height === null) {
+    if (!mine) return;
+    height = p.y + R;                      // ball centres sit one radius above the cloth
+    pockets.forEach(q => q.y = p.y);
   } else {
     if (!mine && !balls.length) return;
     balls.push({ pos:p.setY(height), mine });
@@ -179,7 +183,8 @@ function pin(frame) {
   const space = renderer.xr.getReferenceSpace();
   if (!anchor && !pinning && pockets.length === 6 && frame.createAnchor) {
     pinning = true;
-    const p = pockets[0].clone().applyMatrix4(table.matrix);
+    const p = pockets.reduce((s, q) => s.add(q), new THREE.Vector3())
+      .divideScalar(6).applyMatrix4(table.matrix);   // table centre
     frame.createAnchor(new XRRigidTransform({ x:p.x, y:p.y, z:p.z }), space)
       .then(a => { anchor = a; anchorStart = null; })
       .catch(() => say('Could not pin table, marks may drift'));
@@ -189,7 +194,12 @@ function pin(frame) {
   if (!pose) return;
   const now = new THREE.Matrix4().fromArray(pose.transform.matrix);
   if (!anchorStart) anchorStart = now.clone().invert().multiply(table.matrix);
-  table.matrix.copy(now).multiply(anchorStart);
+  const next = now.multiply(anchorStart);
+  // Ignore jitter: only move if a pocket would shift more than 1.5 cm
+  const moved = pockets.some(q =>
+    q.clone().applyMatrix4(next).distanceTo(q.clone().applyMatrix4(table.matrix)) > 0.015);
+  if (!moved) return;
+  table.matrix.copy(next);
   table.matrixWorldNeedsUpdate = true;
 }
 
@@ -221,7 +231,7 @@ renderer.setAnimationLoop((time, frame) => {
     if (hit(3)) {                                    // stick click
       balls = [];
       if (now[1]) {                                  // with grip: redo table
-        pockets = [];
+        pockets = []; height = null;
         if (anchor) anchor.delete();
         anchor = null; pinning = false;
         table.matrix.identity(); table.matrixWorldNeedsUpdate = true;
